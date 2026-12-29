@@ -15,7 +15,7 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 
-app = FastAPI(title="Sumit Download API", version="1.0.0")
+app = FastAPI(title="Normal Download API", version="1.0.0")
 NO_CACHE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 MAX_MANIFEST = 1024 * 1024
 MAX_PLAYLISTS = 24
@@ -111,10 +111,11 @@ def check_upstream_status(status: int) -> None:
 
 
 class MediaResolver:
-    def __init__(self, client: httpx.Client, budget_seconds: float = 25.0):
+    def __init__(self, client: httpx.Client, budget_seconds: float = 25.0, pw_token: str = ""):
         self.client = client
         self.deadline = time.monotonic() + budget_seconds
         self.seen_playlists: set[str] = set()
+        self.pw_token = pw_token.strip()
 
     def check_budget(self):
         if time.monotonic() >= self.deadline:
@@ -126,6 +127,12 @@ class MediaResolver:
             self.check_budget()
             validate_url(url)
             headers = {"Accept": "*/*", "Accept-Encoding": "identity"}
+            if self.pw_token:
+                headers["Authorization"] = (
+                    self.pw_token
+                    if self.pw_token.lower().startswith("bearer ")
+                    else f"Bearer {self.pw_token}"
+                )
             if not manifest:
                 headers["Range"] = "bytes=0-0"
             try:
@@ -237,15 +244,15 @@ class MediaResolver:
         return MediaResult(final_url, kind, quality)
 
 
-def resolve_media(url: str, quality: str) -> MediaResult:
+def resolve_media(url: str, quality: str, pw_token: str = "") -> MediaResult:
     with httpx.Client(follow_redirects=False, trust_env=False) as client:
-        return MediaResolver(client).resolve(url, quality)
+        return MediaResolver(client, pw_token=pw_token).resolve(url, quality)
 
 
 @app.get("/")
 def home():
     return JSONResponse(
-        {"status": "active", "message": "Sumit Download API is running.", "version": "1.0.0",
+        {"status": "active", "message": "Normal Download API is running.", "version": "1.0.0",
          "formats": ["mp4", "hls", "dash"], "drm_supported": False},
         headers=NO_CACHE,
     )
@@ -258,7 +265,7 @@ def health():
 
 @app.get("/download")
 def download(request: Request, mpd_url: str | None = None, url: str | None = None,
-             quality: str = "480", response: str = "redirect"):
+             quality: str = "480", response: str = "redirect", pw_token: str = ""):
     api_key = os.getenv("DOWNLOAD_API_KEY", "")
     if api_key and not hmac.compare_digest(request.headers.get("x-api-key", "").encode(), api_key.encode()):
         raise ResolverError(401, "INVALID_API_KEY", "A valid X-API-Key header is required.")
@@ -267,7 +274,7 @@ def download(request: Request, mpd_url: str | None = None, url: str | None = Non
     if bool(mpd_url) == bool(url):
         raise ResolverError(400, "MISSING_OR_AMBIGUOUS_URL", "Supply either mpd_url or url.")
     # Reject a commonly malformed nested URL instead of silently losing its query.
-    unexpected = set(request.query_params.keys()) - {"mpd_url", "url", "quality", "response"}
+    unexpected = set(request.query_params.keys()) - {"mpd_url", "url", "quality", "response", "pw_token"}
     if unexpected or any(len(request.query_params.getlist(key)) > 1 for key in request.query_params.keys()):
         raise ResolverError(400, "INVALID_QUERY", "Encode the complete media URL as one query parameter.")
     quality = quality.lower().strip()
@@ -277,7 +284,7 @@ def download(request: Request, mpd_url: str | None = None, url: str | None = Non
         raise ResolverError(400, "INVALID_QUALITY", "Use a supported video height, or best.")
     if response not in {"redirect", "json"}:
         raise ResolverError(400, "INVALID_RESPONSE_MODE", "Use response=redirect or response=json.")
-    result = resolve_media(mpd_url or url or "", quality)
+    result = resolve_media(mpd_url or url or "", quality, pw_token)
     if response == "json":
         return JSONResponse(
             {"status": "success", "url": result.url, "download_url": result.url,
