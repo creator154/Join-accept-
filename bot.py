@@ -51,7 +51,7 @@ if HINDI_FONT is None:
 
 def clean_pdf_text(raw_text: str) -> str:
     """
-    PDF ki bikhri hui lines ko jodta hai taki translation ekdam natural aur real paper jaisa ho.
+    PDF ki bikhri hui lines ko jodta hai taki translation natural aur real paper jaisa ho.
     """
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     cleaned_lines = []
@@ -77,7 +77,7 @@ def clean_pdf_text(raw_text: str) -> str:
 
 def curl_google_translate(text: str) -> str:
     """
-    Direct curl-style GET request to https://googleapis.com (No API key needed).
+    Sahi Google Translate GTX endpoint (POST request taaki lamba text bhi bina error translate ho).
     """
     url = "https://googleapis.com"
     params = {
@@ -85,16 +85,15 @@ def curl_google_translate(text: str) -> str:
         "sl": "en",
         "tl": "hi",
         "dt": "t",
-        "q": text,
     }
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
     }
-    response = requests.get(url, params=params, headers=headers, timeout=25)
+    response = requests.post(url, params=params, data={"q": text}, headers=headers, timeout=25)
     response.raise_for_status()
     data = response.json()
 
-    # Google GTX JSON response se saare translated sentences jodna
     translated_parts = [item[0] for item in data[0] if item and item[0]]
     return "".join(translated_parts)
 
@@ -104,7 +103,11 @@ async def translate_text(text: str) -> str:
     if not cleaned:
         return "(इस पेज पर केवल चित्र/डायग्राम है)"
 
-    # Ek baar me 3500 characters tak bhej sakte hain
+    # Agar page par sirf Answer Key hai (jaise Q63 (1) Q64 (2)...), to translate na karein
+    english_words = re.findall(r"[A-Za-z]{3,}", cleaned)
+    if len(english_words) < 4:
+        return cleaned
+
     chunks = []
     current = ""
     for line in cleaned.splitlines():
@@ -298,7 +301,4 @@ def main():
         stop_signals=(signal.SIGINT, signal.SIGTERM),
     )
 
-
-if __name__ == "__main__":
-    main()
 
