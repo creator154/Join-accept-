@@ -4,7 +4,6 @@ import asyncio
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pypdf import PdfReader
 import fitz
 from PIL import Image
 from deep_translator import GoogleTranslator
