@@ -1,4 +1,3 @@
-
 import io
 import os
 import re
@@ -12,13 +11,12 @@ import pymupdf as fitz
 from PIL import Image
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.lib.enums import TA_LEFT, TA_JUSTIFY
+from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.colors import HexColor
 from reportlab.lib.units import mm
 from reportlab.platypus import (
     SimpleDocTemplate,
     Paragraph,
-    Spacer,
     Table,
     TableStyle,
     PageBreak,
@@ -52,21 +50,15 @@ if HINDI_FONT is None:
 
 
 def clean_pdf_text(raw_text: str) -> str:
-    """
-    PDF se nikle tute hue lines ko jodta hai taki translation natural aur real paper jaisa ho.
-    Questions (Q1, 1., (1), A.) ko nayi line par rakhta hai.
-    """
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     cleaned_lines = []
 
-    # Naye question ya option ke start hone ke patterns
     new_block_pattern = re.compile(
         r"^(\(?[0-9A-Da-d1-4]{1,3}[\)\.\:]|Q\.?\s*\d+|प्रश्न\s*\d+|Assertion|Reason|Statement|कथन|कारण)",
         re.IGNORECASE,
     )
 
     for line in lines:
-        # Faltu watermark ya app links hatane ke liye (optional)
         if line in ["|", "Android App", "iOS App", "PW Website"]:
             continue
 
@@ -75,7 +67,6 @@ def clean_pdf_text(raw_text: str) -> str:
         elif new_block_pattern.match(line):
             cleaned_lines.append(line)
         else:
-            # Pichli line ke saath jod dein taki pura sentence ek saath translate ho
             cleaned_lines[-1] += " " + line
 
     return "\n".join(cleaned_lines)
@@ -86,7 +77,6 @@ async def translate_text(text: str) -> str:
     if not cleaned:
         return ""
 
-    # 3800 characters ke chunks banayein (Google Translate limit ke andar)
     chunks = []
     current = ""
     for line in cleaned.splitlines():
@@ -119,9 +109,6 @@ async def translate_text(text: str) -> str:
 
 
 def format_hindi_html(hindi_text: str) -> str:
-    """
-    Hindi text ko real exam paper ki tarah format aur bold karta hai.
-    """
     escaped = (
         hindi_text.replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -132,14 +119,12 @@ def format_hindi_html(hindi_text: str) -> str:
         line = line.strip()
         if not line:
             continue
-        # Question numbers ko bold karein (jaise Q98, प्रश्न 98, 98.)
         line = re.sub(
             r"^(Q\.?\s*\d+|प्रश्न\s*\d+|\d+\.)\b",
             r"<b>\1</b>",
             line,
             flags=re.IGNORECASE,
         )
-        # Options (1), (2), (3), (4) se pehle thoda gap dein
         if re.match(r"^\([1-4A-Da-d]\)", line):
             formatted_lines.append(f"&nbsp;&nbsp;{line}")
         else:
@@ -150,7 +135,6 @@ def format_hindi_html(hindi_text: str) -> str:
 
 def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
     output = io.BytesIO()
-    # A4 Portrait me Left (English) aur Right (Hindi) side-by-side
     document = SimpleDocTemplate(
         output,
         pagesize=A4,
@@ -166,7 +150,7 @@ def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesI
         parent=styles["BodyText"],
         fontName=HINDI_FONT,
         fontSize=9.0,
-        leading=13.5,  # Line spacing real exam paper jaisi
+        leading=13.5,
         alignment=TA_LEFT,
         textColor=HexColor("#000000"),
     )
@@ -176,7 +160,6 @@ def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesI
 
     for page_number, hindi_text in enumerate(hindi_pages):
         page = source[page_number]
-        # High quality image render (2.0x zoom) taki English side ekdam crisp dikhe
         pixmap = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
         image = Image.open(io.BytesIO(pixmap.tobytes("png")))
 
@@ -200,7 +183,6 @@ def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesI
         hindi_html = format_hindi_html(hindi_text)
         hindi_col = Paragraph(hindi_html, hindi_style)
 
-        # Side-by-Side Bilingual Table
         table = Table(
             [[english_col, hindi_col]],
             colWidths=[98 * mm, 98 * mm],
@@ -216,9 +198,7 @@ def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesI
                     ("RIGHTPADDING", (1, 0), (1, 0), 2),
                     ("TOPPADDING", (0, 0), (-1, -1), 2),
                     ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
-                    # Beech ki vertical divider line (Real Bilingual Paper look)
                     ("LINEBEFORE", (1, 0), (1, 0), 0.8, HexColor("#222222")),
-                    # Outer border (Optional: real test booklet look ke liye)
                     ("BOX", (0, 0), (-1, -1), 0.5, HexColor("#CCCCCC")),
                 ]
             )
@@ -236,7 +216,7 @@ def make_bilingual_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesI
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📄 कोई भी English PDF भेजें।\n"
-        "मैं Left Side में Original English और Right Side में शुद्ध Hindi वाला **Bilingual Exam Paper PDF** बना दूँगा।"
+        "मैं Left Side में Original English और Right Side में शुद्ध Hindi वाला Bilingual Exam Paper PDF बना दूँगा।"
     )
 
 
@@ -291,3 +271,12 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        stop_signals=(signal.SIGINT, signal.SIGTERM),
+    )
+
+
+if __name__ == "__main__":
+    main()
