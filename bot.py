@@ -6,7 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 import pymupdf as fitz
 from PIL import Image
-from deep_translator import GoogleTranslator
+from deep_translator import MyMemoryTranslator
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_LEFT
@@ -36,58 +36,52 @@ for font_path in FONT_PATHS:
         break
 
 if HINDI_FONT is None:
-    raise RuntimeError(
-        "Hindi font missing. Add Heroku Apt buildpack and Aptfile with fonts-noto-core."
-    )
+    raise RuntimeError("Hindi font missing. Add Aptfile with fonts-noto-core.")
 
 
 async def translate_text(text: str) -> str:
     if not text.strip():
         return ""
 
-    translator = GoogleTranslator(source="en", target="hi")
-    chunks = []
-    current = ""
-
+    chunks, current = [], ""
     for line in text.splitlines():
-        if len(current) + len(line) > 3800:
+        if len(current) + len(line) > 450:
             if current.strip():
                 chunks.append(current.strip())
             current = line
         else:
             current += "\n" + line
-
     if current.strip():
         chunks.append(current.strip())
 
     result = []
     for chunk in chunks:
-        translated = await asyncio.to_thread(translator.translate, chunk)
-        result.append(translated or "")
-
+        translated = ""
+        for attempt in range(3):
+            try:
+                translator = MyMemoryTranslator(source="en", target="hi")
+                translated = await asyncio.to_thread(translator.translate, chunk)
+                if translated:
+                    break
+            except Exception as error:
+                print(f"Translation retry {attempt + 1}: {error!r}")
+                await asyncio.sleep(2 * (attempt + 1))
+        result.append(translated or chunk)
+        await asyncio.sleep(1.2)
     return "\n".join(result).strip()
 
 
 def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
     output = io.BytesIO()
-
     document = SimpleDocTemplate(
-        output,
-        pagesize=A4,
-        leftMargin=10 * mm,
-        rightMargin=10 * mm,
-        topMargin=10 * mm,
-        bottomMargin=10 * mm,
+        output, pagesize=A4,
+        leftMargin=10 * mm, rightMargin=10 * mm,
+        topMargin=10 * mm, bottomMargin=10 * mm,
     )
-
     styles = getSampleStyleSheet()
     hindi_style = ParagraphStyle(
-        "Hindi",
-        parent=styles["BodyText"],
-        fontName=HINDI_FONT,
-        fontSize=8.5,
-        leading=11.5,
-        alignment=TA_LEFT,
+        "Hindi", parent=styles["BodyText"], fontName=HINDI_FONT,
+        fontSize=8.5, leading=11.5, alignment=TA_LEFT,
         textColor=HexColor("#111111"),
     )
 
@@ -97,9 +91,7 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
     for page_number, hindi_text in enumerate(hindi_pages):
         page = source[page_number]
         pixmap = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
-
-        image_data = io.BytesIO(pixmap.tobytes("png"))
-        image = Image.open(image_data)
+        image = Image.open(io.BytesIO(pixmap.tobytes("png")))
         image.thumbnail((88 * mm, 260 * mm), Image.Resampling.LANCZOS)
 
         image_buffer = io.BytesIO()
@@ -107,7 +99,6 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
         image_buffer.seek(0)
 
         from reportlab.platypus import Image as ReportLabImage
-
         english_page = ReportLabImage(
             image_buffer,
             width=88 * mm,
@@ -120,24 +111,20 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
             .replace(">", "&gt;")
             .replace("\n", "<br/>")
         )
-
         hindi_page = Paragraph(safe_text, hindi_style)
 
         table = Table(
             [[english_page, hindi_page]],
-            colWidths=[91 * mm, 91 * mm],
-            hAlign="CENTER",
+            colWidths=[91 * mm, 91 * mm], hAlign="CENTER",
         )
-        table.setStyle(
-            TableStyle([
-                ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                ("LEFTPADDING", (0, 0), (-1, -1), 5),
-                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-                ("TOPPADDING", (0, 0), (-1, -1), 5),
-                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-                ("LINEBEFORE", (1, 0), (1, 0), 0.6, HexColor("#999999")),
-            ])
-        )
+        table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LINEBEFORE", (1, 0), (1, 0), 0.6, HexColor("#999999")),
+        ]))
         story.append(table)
         story.append(Spacer(1, 5))
 
@@ -153,30 +140,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    document = update.message.document
-
-    if not document.file_name.lower().endswith(".pdf"):
-        await update.message.reply_text("कृपया केवल PDF भेजें।")
-        return
-
-    await update.message.chat.send_action(ChatAction.TYPING)
-    status = await update.message.reply_text("PDF पढ़ रहा हूँ और Hindi translation बना रहा हूँ...")
-
+    status = None
     try:
+        document = update.message.document
+        if not document.file_name.lower().endswith(".pdf"):
+            await update.message.reply_text("कृपया केवल PDF भेजें।")
+            return
+
+        await update.message.chat.send_action(ChatAction.TYPING)
+        status = await update.message.reply_text("PDF पढ़ रहा हूँ और Hindi translation बना रहा हूँ...")
+
         telegram_file = await document.get_file()
         pdf_buffer = io.BytesIO()
         await telegram_file.download_to_memory(pdf_buffer)
         original_pdf = pdf_buffer.getvalue()
-
         source = fitz.open(stream=original_pdf, filetype="pdf")
+
         hindi_pages = []
-
         for index, page in enumerate(source):
+            await status.edit_text(f"Page {index + 1}/{len(source)} translate हो रहा है...")
             text = page.get_text("text").strip()
-            await status.edit_text(
-                f"Page {index + 1}/{len(source)} translate हो रहा है..."
-            )
-
             if text:
                 hindi_pages.append(await translate_text(text))
             else:
@@ -184,16 +167,19 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         result = make_pdf(original_pdf, hindi_pages)
         await status.delete()
-
         await update.message.reply_document(
-            document=result,
-            filename="English-Hindi-Clean.pdf",
+            document=result, filename="English-Hindi-Clean.pdf",
             caption="Clean English + Hindi PDF तैयार है।",
         )
-
     except Exception as error:
-        print("PDF ERROR:", repr(error))
-        await status.edit_text("PDF बनाते समय error आया। Logs check करें।")
+        print(f"PDF ERROR: {error!r}")
+        if status:
+            try:
+                await status.edit_text(
+                    "Translation service busy है। 1–2 मिनट बाद फिर try करें।"
+                )
+            except Exception:
+                pass
 
 
 def main():
