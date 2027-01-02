@@ -33,8 +33,8 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 TRANSLATION_SEMAPHORE = asyncio.Semaphore(2)
 
 FONT_PATHS = [
-    "/app/.apt/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/app/.apt/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "fonts/NotoSansDevanagari-Regular.ttf",
 ]
 
@@ -46,13 +46,10 @@ for font_path in FONT_PATHS:
         break
 
 if HINDI_FONT is None:
-    raise RuntimeError("Hindi font missing! Heroku par Aptfile me 'fonts-noto-core' add karein.")
+    raise RuntimeError("Hindi font missing! Dockerfile me 'fonts-noto-core' check karein.")
 
 
 def clean_pdf_text(raw_text: str) -> str:
-    """
-    PDF ki bikhri hui lines ko jodta hai taki translation natural aur real paper jaisa ho.
-    """
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     cleaned_lines = []
 
@@ -76,9 +73,6 @@ def clean_pdf_text(raw_text: str) -> str:
 
 
 def curl_google_translate(text: str) -> str:
-    """
-    Sahi Google Translate GTX endpoint (POST request taaki lamba text bhi bina error translate ho).
-    """
     url = "https://googleapis.com"
     params = {
         "client": "gtx",
@@ -103,7 +97,6 @@ async def translate_text(text: str) -> str:
     if not cleaned:
         return "(इस पेज पर केवल चित्र/डायग्राम है)"
 
-    # Agar page par sirf Answer Key hai (jaise Q63 (1) Q64 (2)...), to translate na karein
     english_words = re.findall(r"[A-Za-z]{3,}", cleaned)
     if len(english_words) < 4:
         return cleaned
@@ -301,4 +294,7 @@ def main():
         stop_signals=(signal.SIGINT, signal.SIGTERM),
     )
 
+
+if __name__ == "__main__":
+    main()
 
