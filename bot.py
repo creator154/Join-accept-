@@ -1,135 +1,261 @@
 import io
 import os
-import asyncio
 from pathlib import Path
 
-from dotenv import load_dotenv
-from openai import AsyncOpenAI
-from pypdf import PdfReader
 import fitz
 from PIL import Image
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_LEFT
 from reportlab.lib.colors import HexColor
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image as RLImage
+)
 from telegram import Update
 from telegram.constants import ChatAction
-from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+from telegram.ext import (
+    Application, CommandHandler, MessageHandler,
+    ContextTypes, filters
+)
 
 load_dotenv()
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 MODEL = os.getenv("TRANSLATION_MODEL", "gpt-4o-mini")
+
+if not BOT_TOKEN or not OPENAI_API_KEY:
+    raise RuntimeError("BOT_TOKEN और OPENAI_API_KEY Config Vars में डालें।")
+
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
-FONT_PATH = "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"
-if Path(FONT_PATH).exists():
-    pdfmetrics.registerFont(TTFont("NotoSansDevanagari", FONT_PATH))
-else:
-    # Local fallback; Docker/Heroku installs the Devanagari font.
-    pdfmetrics.registerFont(TTFont("NotoSansDevanagari", "NotoSansDevanagari-Regular.ttf"))
+# Hindi font खोजें—font न मिले तो bot crash नहीं होगा
+font_paths = [
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/app/fonts/NotoSansDevanagari-Regular.ttf",
+    "fonts/NotoSansDevanagari-Regular.ttf",
+    "NotoSansDevanagari-Regular.ttf",
+]
+
+HINDI_FONT = "Helvetica"
+
+for font_path in font_paths:
+    if Path(font_path).exists():
+        pdfmetrics.registerFont(TTFont("HindiFont", font_path))
+        HINDI_FONT = "HindiFont"
+        break
 
 
 async def translate_naturally(text: str) -> str:
     if not text.strip():
         return ""
-    prompt = (
-        "Translate the following English textbook content into natural, fluent Hindi. "
-        "Write like a good Indian teacher wrote it, not like machine translation. "
-        "Preserve meaning, numbers, formulas, headings, names and technical terms. "
-        "Keep common science terms in English in brackets where that improves clarity. "
-        "Do not add explanations, labels, greetings or comments. Return only the Hindi text.\n\n"
-        f"TEXT:\n{text}"
-    )
-    result = await client.chat.completions.create(
+
+    prompt = f"""
+Translate this English educational content into natural, fluent Hindi.
+
+Rules:
+- Hindi should sound like a real Indian teacher wrote it.
+- Do not translate word-by-word.
+- Preserve question numbers, options, formulas, values and technical meaning.
+- Keep important technical terms in English brackets when useful.
+- Do not add explanations or extra content.
+- Return only the Hindi translation.
+
+TEXT:
+{text}
+"""
+
+    response = await client.chat.completions.create(
         model=MODEL,
-        temperature=0.25,
-        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
+        messages=[
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ]
     )
-    return result.choices[0].message.content.strip()
+
+    return response.choices[0].message.content.strip()
 
 
-def make_pdf(pairs: list[tuple[str, str]], original_pdf: bytes) -> io.BytesIO:
+def create_output_pdf(original_pdf: bytes, translations: list[str]) -> io.BytesIO:
     output = io.BytesIO()
-    doc = SimpleDocTemplate(output, pagesize=A4, rightMargin=12*mm, leftMargin=12*mm,
-                            topMargin=12*mm, bottomMargin=12*mm)
+
+    document = SimpleDocTemplate(
+        output,
+        pagesize=A4,
+        rightMargin=10 * mm,
+        leftMargin=10 * mm,
+        topMargin=10 * mm,
+        bottomMargin=10 * mm
+    )
+
     styles = getSampleStyleSheet()
-    english = ParagraphStyle("English", parent=styles["BodyText"], fontName="Helvetica",
-                             fontSize=9.2, leading=12, textColor=HexColor("#222222"),
-                             alignment=TA_LEFT, spaceAfter=4)
-    hindi = ParagraphStyle("Hindi", parent=english, fontName="NotoSansDevanagari",
-                           fontSize=9.2, leading=13, spaceAfter=4)
+
+    hindi_style = ParagraphStyle(
+        "HindiStyle",
+        parent=styles["BodyText"],
+        fontName=HINDI_FONT,
+        fontSize=8.5,
+        leading=11.5,
+        alignment=TA_LEFT,
+        textColor=HexColor("#111111"),
+        spaceAfter=3
+    )
+
+    source_pdf = fitz.open(stream=original_pdf, filetype="pdf")
     story = []
-    # Keep each original page as a real image on the left. This preserves
-    # diagrams, question numbering, formulas and the authentic paper look.
-    source = fitz.open(stream=original_pdf, filetype="pdf")
-    for index, (en, hi) in enumerate(pairs):
-        page = source[index]
-        pix = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
-        image_data = io.BytesIO(pix.tobytes("png"))
-        image = Image.open(image_data)
-        image.thumbnail((88*mm, 250*mm), Image.Resampling.LANCZOS)
-        left = io.BytesIO()
-        image.save(left, format="PNG")
-        left.seek(0)
-        from reportlab.platypus import Image as RLImage
-        left_image = RLImage(left, width=88*mm, height=88*mm * image.height / image.width)
-        right = Paragraph(hi.replace("\n", "<br/>") , hindi)
-        table = Table([[left_image, right]], colWidths=[91*mm, 91*mm], hAlign="CENTER")
-        table.setStyle(TableStyle([
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 7),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
-            ("TOPPADDING", (0, 0), (-1, -1), 6),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-            ("LINEBELOW", (0, 0), (-1, -1), 0.25, HexColor("#dddddd")),
-            ("LINEBEFORE", (1, 0), (1, 0), 0.6, HexColor("#c8c8c8")),
-        ]))
+
+    for page_number, hindi_text in enumerate(translations):
+        if page_number >= len(source_pdf):
+            break
+
+        source_page = source_pdf[page_number]
+
+        # Original English page को image की तरह preserve करना
+        pixmap = source_page.get_pixmap(
+            matrix=fitz.Matrix(1.35, 1.35),
+            alpha=False
+        )
+
+        image_bytes = io.BytesIO(pixmap.tobytes("png"))
+        original_image = Image.open(image_bytes)
+
+        original_image.thumbnail(
+            (88 * mm, 260 * mm),
+            Image.Resampling.LANCZOS
+        )
+
+        final_image = io.BytesIO()
+        original_image.save(final_image, format="PNG")
+        final_image.seek(0)
+
+        english_page = RLImage(
+            final_image,
+            width=88 * mm,
+            height=88 * mm * original_image.height / original_image.width
+        )
+
+        clean_hindi = hindi_text.replace("&", "&amp;")
+        clean_hindi = clean_hindi.replace("<", "&lt;")
+        clean_hindi = clean_hindi.replace(">", "&gt;")
+        clean_hindi = clean_hindi.replace("\n", "<br/>")
+
+        hindi_page = Paragraph(clean_hindi, hindi_style)
+
+        table = Table(
+            [[english_page, hindi_page]],
+            colWidths=[91 * mm, 91 * mm],
+            hAlign="CENTER"
+        )
+
+        table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LINEBEFORE", (1, 0), (1, 0), 0.6, HexColor("#999999")),
+            ])
+        )
+
         story.append(table)
-    doc.build(story)
+        story.append(Spacer(1, 5))
+
+    document.build(story)
     output.seek(0)
     return output
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("English PDF भेजें। मैं natural Hindi translation के साथ clean side-by-side PDF बना दूँगा।")
+    await update.message.reply_text(
+        "English PDF भेजें।\n\n"
+        "मैं original English page को preserve करके "
+        "natural Hindi translation side-by-side PDF में दूँगा।"
+    )
 
 
 async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
     document = update.message.document
+
     if not document.file_name.lower().endswith(".pdf"):
-        await update.message.reply_text("कृपया केवल PDF भेजें।")
+        await update.message.reply_text("कृपया केवल PDF file भेजें।")
         return
+
     await update.message.chat.send_action(ChatAction.TYPING)
-    status = await update.message.reply_text("PDF पढ़ रहा हूँ और natural Hindi तैयार कर रहा हूँ…")
-    tg_file = await document.get_file()
-    raw = io.BytesIO()
-    await tg_file.download_to_memory(raw)
-    raw.seek(0)
-    pages = PdfReader(raw).pages
-    pairs = []
-    for page in pages:
-        text = page.extract_text() or ""
-        if text.strip():
-            pairs.append((text.strip(), await translate_naturally(text.strip())))
-    if not pairs:
-        await status.edit_text("इस PDF में selectable text नहीं मिला। Scanned PDF के लिए OCR version चाहिए।")
-        return
-    result = make_pdf(pairs, raw.getvalue())
-    await status.delete()
-    await update.message.reply_document(result, filename="English-Hindi-Natural.pdf",
-                                        caption="English + natural Hindi PDF तैयार है।")
+
+    status = await update.message.reply_text(
+        "PDF पढ़ रहा हूँ और natural Hindi तैयार कर रहा हूँ..."
+    )
+
+    try:
+        telegram_file = await document.get_file()
+
+        pdf_buffer = io.BytesIO()
+        await telegram_file.download_to_memory(pdf_buffer)
+
+        original_pdf = pdf_buffer.getvalue()
+        source_pdf = fitz.open(stream=original_pdf, filetype="pdf")
+
+        translations = []
+
+        for page_number, page in enumerate(source_pdf):
+            english_text = page.get_text("text").strip()
+
+            if not english_text:
+                translations.append(
+                    "इस page में text नहीं मिला। Original page left side पर preserve है।"
+                )
+                continue
+
+            await status.edit_text(
+                f"Page {page_number + 1}/{len(source_pdf)} translate हो रहा है..."
+            )
+
+            hindi_text = await translate_naturally(english_text)
+            translations.append(hindi_text)
+
+        result_pdf = create_output_pdf(
+            original_pdf,
+            translations
+        )
+
+        await status.delete()
+
+        await update.message.reply_document(
+            document=result_pdf,
+            filename="English-Hindi-Clean.pdf",
+            caption="Clean English + Natural Hindi PDF तैयार है।"
+        )
+
+    except Exception as error:
+        print("PDF ERROR:", repr(error))
+
+        await status.edit_text(
+            "PDF बनाते समय error आया। कृपया छोटी PDF से दोबारा try करें।"
+        )
 
 
 def main():
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
-    app.run_polling()
+    application = Application.builder().token(BOT_TOKEN).build()
+
+    application.add_handler(
+        CommandHandler("start", start)
+    )
+
+    application.add_handler(
+        MessageHandler(filters.Document.PDF, handle_pdf)
+    )
+
+    print("Bot started successfully")
+    application.run_polling()
 
 
 if __name__ == "__main__":
