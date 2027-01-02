@@ -32,21 +32,21 @@ load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TRANSLATION_SEMAPHORE = asyncio.Semaphore(2)
 
-FONT_PATHS = [
-    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-    "/app/.apt/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
-    "fonts/NotoSansDevanagari-Regular.ttf",
-]
-
+# System me kahin bhi NotoSansDevanagari ya Lohit-Devanagari font auto-find karein
 HINDI_FONT = None
-for font_path in FONT_PATHS:
-    if Path(font_path).exists():
-        pdfmetrics.registerFont(TTFont("HindiFont", font_path))
-        HINDI_FONT = "HindiFont"
+for search_dir in [Path("/usr/share/fonts"), Path("/app")]:
+    if search_dir.exists():
+        for font_file in search_dir.rglob("*.ttf"):
+            if "devanagari" in font_file.name.lower():
+                pdfmetrics.registerFont(TTFont("HindiFont", str(font_file)))
+                HINDI_FONT = "HindiFont"
+                print(f"Loaded Hindi font: {font_file}")
+                break
+    if HINDI_FONT:
         break
 
 if HINDI_FONT is None:
-    raise RuntimeError("Hindi font missing! Dockerfile me 'fonts-noto-core' check karein.")
+    raise RuntimeError("Hindi font missing! Dockerfile me 'fonts-noto-core fonts-noto-extra' check karein.")
 
 
 def clean_pdf_text(raw_text: str) -> str:
@@ -73,8 +73,8 @@ def clean_pdf_text(raw_text: str) -> str:
 
 
 def curl_google_translate(text: str) -> str:
-    url = "https://translate." + "https://googleapis.com"
-
+    host = "translate." + "googleapis.com"
+    url = f"https://{host}/translate_a/single"
     params = {
         "client": "gtx",
         "sl": "en",
@@ -298,4 +298,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
