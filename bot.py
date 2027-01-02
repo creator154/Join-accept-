@@ -28,7 +28,6 @@ FONT_PATHS = [
     "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
     "fonts/NotoSansDevanagari-Regular.ttf",
 ]
-
 HINDI_FONT = None
 for path in FONT_PATHS:
     if Path(path).exists():
@@ -40,37 +39,29 @@ if HINDI_FONT is None:
 
 
 async def translate_text(text: str) -> str:
-    if not text.strip():
-        return ""
     chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)]
 
-    async def translate_chunk(chunk: str) -> str:
+    async def one(chunk):
         async with TRANSLATION_SEMAPHORE:
             for attempt in range(3):
                 try:
                     response = await asyncio.to_thread(
                         requests.get,
                         "https://translate.googleapis.com/translate_a/single",
-                        params={
-                            "client": "gtx", "sl": "en", "tl": "hi",
-                            "dt": "t", "q": chunk,
-                        },
+                        params={"client": "gtx", "sl": "en", "tl": "hi", "dt": "t", "q": chunk},
                         timeout=30,
                     )
                     response.raise_for_status()
                     data = response.json()
-                    result = "".join(part[0] for part in data[0] if part and part[0])
-                    if result:
-                        return result
-                    raise RuntimeError("Empty translation response")
+                    value = "".join(part[0] for part in data[0] if part and part[0])
+                    if value:
+                        return value
                 except Exception as error:
                     print(f"Translation retry {attempt + 1}: {error!r}")
                     await asyncio.sleep(2 * (attempt + 1))
             return chunk
 
-    return "\n".join(await asyncio.gather(
-        *(translate_chunk(chunk) for chunk in chunks)
-    )).strip()
+    return "\n".join(await asyncio.gather(*(one(chunk) for chunk in chunks)))
 
 
 def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
@@ -92,21 +83,24 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
         page = source[number]
         pixmap = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
         image = Image.open(io.BytesIO(pixmap.tobytes("png")))
-        image.thumbnail((88 * mm, 260 * mm), Image.Resampling.LANCZOS)
         image_buffer = io.BytesIO()
         image.save(image_buffer, format="PNG")
         image_buffer.seek(0)
+
+        # Explicitly fit the original page inside ReportLab's printable frame.
+        pixel_width, pixel_height = image.size
+        scale = min((88 * mm) / pixel_width, (245 * mm) / pixel_height)
         from reportlab.platypus import Image as ReportLabImage
         left = ReportLabImage(
-            image_buffer, width=88 * mm,
-            height=88 * mm * image.height / image.width,
+            image_buffer,
+            width=pixel_width * scale,
+            height=pixel_height * scale,
         )
+
         safe = (hindi_text.replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace("\n", "<br/>"))
-        table = Table(
-            [[left, Paragraph(safe, hindi_style)]],
-            colWidths=[91 * mm, 91 * mm], hAlign="CENTER",
-        )
+        table = Table([[left, Paragraph(safe, hindi_style)]],
+                      colWidths=[91 * mm, 91 * mm], hAlign="CENTER")
         table.setStyle(TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "TOP"),
             ("LEFTPADDING", (0, 0), (-1, -1), 5),
@@ -143,29 +137,22 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         original_pdf = buffer.getvalue()
         source = fitz.open(stream=original_pdf, filetype="pdf")
         page_texts = [page.get_text("text").strip() for page in source]
-        await status.edit_text(
-            f"{len(page_texts)} pages fast mode में translate हो रहे हैं..."
-        )
-
-        async def translate_page(text: str) -> str:
-            return await translate_text(text) if text else (
-                "इस page में text नहीं मिला। Original page preserve है।"
-            )
-
-        hindi_pages = await asyncio.gather(
-            *(translate_page(text) for text in page_texts)
-        )
+        await status.edit_text(f"{len(page_texts)} pages translate हो रहे हैं...")
+        hindi_pages = await asyncio.gather(*(
+            translate_text(text) if text else asyncio.sleep(0, result="इस page में text नहीं मिला। Original page preserve है.")
+            for text in page_texts
+        ))
         result = make_pdf(original_pdf, hindi_pages)
         await status.delete()
         await update.message.reply_document(
             result, filename="English-Hindi-Clean.pdf",
-            caption="Clean English + Hindi PDF तैयार है.",
+            caption="Clean English + Hindi PDF तैयार है।",
         )
     except Exception as error:
         print(f"PDF ERROR: {error!r}")
         if status:
             try:
-                await status.edit_text("Translation service busy है। थोड़ी देर बाद try करें।")
+                await status.edit_text("PDF बनाते समय error आया। Logs check करें।")
             except Exception:
                 pass
 
