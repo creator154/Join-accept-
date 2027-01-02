@@ -73,7 +73,8 @@ def clean_pdf_text(raw_text: str) -> str:
 
 
 def curl_google_translate(text: str) -> str:
-    url = "https://googleapis.com"
+    url = "https://translate." + "https://googleapis.com"
+
     params = {
         "client": "gtx",
         "sl": "en",
