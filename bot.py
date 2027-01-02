@@ -6,7 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 import pymupdf as fitz
 from PIL import Image
-from deep_translator import MyMemoryTranslator
+import requests
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_LEFT
@@ -21,6 +21,7 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 
 load_dotenv()
 BOT_TOKEN = os.environ["BOT_TOKEN"]
+TRANSLATION_SEMAPHORE = asyncio.Semaphore(8)
 
 FONT_PATHS = [
     "/app/.apt/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
@@ -43,7 +44,8 @@ async def translate_text(text: str) -> str:
     if not text.strip():
         return ""
 
-    chunks, current = [], ""
+    chunks = []
+    current = ""
     for line in text.splitlines():
         if len(current) + len(line) > 450:
             if current.strip():
@@ -54,20 +56,28 @@ async def translate_text(text: str) -> str:
     if current.strip():
         chunks.append(current.strip())
 
-    result = []
-    for chunk in chunks:
-        translated = ""
-        for attempt in range(3):
-            try:
-                translator = MyMemoryTranslator(source="en", target="hi")
-                translated = await asyncio.to_thread(translator.translate, chunk)
-                if translated:
-                    break
-            except Exception as error:
-                print(f"Translation retry {attempt + 1}: {error!r}")
-                await asyncio.sleep(2 * (attempt + 1))
-        result.append(translated or chunk)
-        await asyncio.sleep(1.2)
+    async def translate_chunk(chunk: str) -> str:
+        async with TRANSLATION_SEMAPHORE:
+            for attempt in range(3):
+                try:
+                    response = await asyncio.to_thread(
+                        requests.get,
+                        "https://api.mymemory.translated.net/get",
+                        params={"q": chunk, "langpair": "en|hi"},
+                        timeout=30,
+                    )
+                    response.raise_for_status()
+                    data = response.json()
+                    translated = data.get("responseData", {}).get("translatedText", "")
+                    if translated:
+                        return translated
+                    raise RuntimeError(data.get("responseDetails", "Empty translation"))
+                except Exception as error:
+                    print(f"Translation retry {attempt + 1}: {error!r}")
+                    await asyncio.sleep(1.5 * (attempt + 1))
+            return chunk
+
+    result = await asyncio.gather(*(translate_chunk(chunk) for chunk in chunks))
     return "\n".join(result).strip()
 
 
@@ -87,7 +97,6 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
 
     source = fitz.open(stream=original_pdf, filetype="pdf")
     story = []
-
     for page_number, hindi_text in enumerate(hindi_pages):
         page = source[page_number]
         pixmap = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
@@ -97,7 +106,6 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
         image_buffer = io.BytesIO()
         image.save(image_buffer, format="PNG")
         image_buffer.seek(0)
-
         from reportlab.platypus import Image as ReportLabImage
         english_page = ReportLabImage(
             image_buffer,
@@ -111,10 +119,8 @@ def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
             .replace(">", "&gt;")
             .replace("\n", "<br/>")
         )
-        hindi_page = Paragraph(safe_text, hindi_style)
-
         table = Table(
-            [[english_page, hindi_page]],
+            [[english_page, Paragraph(safe_text, hindi_style)]],
             colWidths=[91 * mm, 91 * mm], hAlign="CENTER",
         )
         table.setStyle(TableStyle([
@@ -149,35 +155,37 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await update.message.chat.send_action(ChatAction.TYPING)
         status = await update.message.reply_text("PDF पढ़ रहा हूँ और Hindi translation बना रहा हूँ...")
-
         telegram_file = await document.get_file()
         pdf_buffer = io.BytesIO()
         await telegram_file.download_to_memory(pdf_buffer)
         original_pdf = pdf_buffer.getvalue()
         source = fitz.open(stream=original_pdf, filetype="pdf")
+        page_texts = [page.get_text("text").strip() for page in source]
 
-        hindi_pages = []
-        for index, page in enumerate(source):
-            await status.edit_text(f"Page {index + 1}/{len(source)} translate हो रहा है...")
-            text = page.get_text("text").strip()
+        async def translate_page(text: str) -> str:
             if text:
-                hindi_pages.append(await translate_text(text))
-            else:
-                hindi_pages.append("इस page में text नहीं मिला। Original page preserve है।")
+                return await translate_text(text)
+            return "इस page में text नहीं मिला। Original page preserve है।"
+
+        await status.edit_text(
+            f"{len(page_texts)} pages fast mode में translate हो रहे हैं..."
+        )
+        hindi_pages = await asyncio.gather(
+            *(translate_page(text) for text in page_texts)
+        )
 
         result = make_pdf(original_pdf, hindi_pages)
         await status.delete()
         await update.message.reply_document(
-            document=result, filename="English-Hindi-Clean.pdf",
+            document=result,
+            filename="English-Hindi-Clean.pdf",
             caption="Clean English + Hindi PDF तैयार है।",
         )
     except Exception as error:
         print(f"PDF ERROR: {error!r}")
         if status:
             try:
-                await status.edit_text(
-                    "Translation service busy है। 1–2 मिनट बाद फिर try करें।"
-                )
+                await status.edit_text("Translation service busy है। थोड़ी देर बाद try करें।")
             except Exception:
                 pass
 
