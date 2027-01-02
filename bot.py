@@ -1,0 +1,207 @@
+import io
+import os
+import asyncio
+from pathlib import Path
+
+from dotenv import load_dotenv
+import pymupdf as fitz
+from PIL import Image
+from deep_translator import GoogleTranslator
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.enums import TA_LEFT
+from reportlab.lib.colors import HexColor
+from reportlab.lib.units import mm
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from telegram import Update
+from telegram.constants import ChatAction
+from telegram.ext import Application, CommandHandler, MessageHandler, ContextTypes, filters
+
+load_dotenv()
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+
+FONT_PATHS = [
+    "/app/.apt/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+    "fonts/NotoSansDevanagari-Regular.ttf",
+]
+
+HINDI_FONT = None
+for font_path in FONT_PATHS:
+    if Path(font_path).exists():
+        pdfmetrics.registerFont(TTFont("HindiFont", font_path))
+        HINDI_FONT = "HindiFont"
+        break
+
+if HINDI_FONT is None:
+    raise RuntimeError(
+        "Hindi font missing. Add Heroku Apt buildpack and Aptfile with fonts-noto-core."
+    )
+
+
+async def translate_text(text: str) -> str:
+    if not text.strip():
+        return ""
+
+    translator = GoogleTranslator(source="en", target="hi")
+    chunks = []
+    current = ""
+
+    for line in text.splitlines():
+        if len(current) + len(line) > 3800:
+            if current.strip():
+                chunks.append(current.strip())
+            current = line
+        else:
+            current += "\n" + line
+
+    if current.strip():
+        chunks.append(current.strip())
+
+    result = []
+    for chunk in chunks:
+        translated = await asyncio.to_thread(translator.translate, chunk)
+        result.append(translated or "")
+
+    return "\n".join(result).strip()
+
+
+def make_pdf(original_pdf: bytes, hindi_pages: list[str]) -> io.BytesIO:
+    output = io.BytesIO()
+
+    document = SimpleDocTemplate(
+        output,
+        pagesize=A4,
+        leftMargin=10 * mm,
+        rightMargin=10 * mm,
+        topMargin=10 * mm,
+        bottomMargin=10 * mm,
+    )
+
+    styles = getSampleStyleSheet()
+    hindi_style = ParagraphStyle(
+        "Hindi",
+        parent=styles["BodyText"],
+        fontName=HINDI_FONT,
+        fontSize=8.5,
+        leading=11.5,
+        alignment=TA_LEFT,
+        textColor=HexColor("#111111"),
+    )
+
+    source = fitz.open(stream=original_pdf, filetype="pdf")
+    story = []
+
+    for page_number, hindi_text in enumerate(hindi_pages):
+        page = source[page_number]
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(1.25, 1.25), alpha=False)
+
+        image_data = io.BytesIO(pixmap.tobytes("png"))
+        image = Image.open(image_data)
+        image.thumbnail((88 * mm, 260 * mm), Image.Resampling.LANCZOS)
+
+        image_buffer = io.BytesIO()
+        image.save(image_buffer, format="PNG")
+        image_buffer.seek(0)
+
+        from reportlab.platypus import Image as ReportLabImage
+
+        english_page = ReportLabImage(
+            image_buffer,
+            width=88 * mm,
+            height=88 * mm * image.height / image.width,
+        )
+
+        safe_text = (
+            hindi_text.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\n", "<br/>")
+        )
+
+        hindi_page = Paragraph(safe_text, hindi_style)
+
+        table = Table(
+            [[english_page, hindi_page]],
+            colWidths=[91 * mm, 91 * mm],
+            hAlign="CENTER",
+        )
+        table.setStyle(
+            TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LINEBEFORE", (1, 0), (1, 0), 0.6, HexColor("#999999")),
+            ])
+        )
+        story.append(table)
+        story.append(Spacer(1, 5))
+
+    document.build(story)
+    output.seek(0)
+    return output
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "English PDF भेजें। Original English page के साथ natural Hindi side-by-side बनेगी।"
+    )
+
+
+async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    document = update.message.document
+
+    if not document.file_name.lower().endswith(".pdf"):
+        await update.message.reply_text("कृपया केवल PDF भेजें।")
+        return
+
+    await update.message.chat.send_action(ChatAction.TYPING)
+    status = await update.message.reply_text("PDF पढ़ रहा हूँ और Hindi translation बना रहा हूँ...")
+
+    try:
+        telegram_file = await document.get_file()
+        pdf_buffer = io.BytesIO()
+        await telegram_file.download_to_memory(pdf_buffer)
+        original_pdf = pdf_buffer.getvalue()
+
+        source = fitz.open(stream=original_pdf, filetype="pdf")
+        hindi_pages = []
+
+        for index, page in enumerate(source):
+            text = page.get_text("text").strip()
+            await status.edit_text(
+                f"Page {index + 1}/{len(source)} translate हो रहा है..."
+            )
+
+            if text:
+                hindi_pages.append(await translate_text(text))
+            else:
+                hindi_pages.append("इस page में text नहीं मिला। Original page preserve है।")
+
+        result = make_pdf(original_pdf, hindi_pages)
+        await status.delete()
+
+        await update.message.reply_document(
+            document=result,
+            filename="English-Hindi-Clean.pdf",
+            caption="Clean English + Hindi PDF तैयार है।",
+        )
+
+    except Exception as error:
+        print("PDF ERROR:", repr(error))
+        await status.edit_text("PDF बनाते समय error आया। Logs check करें।")
+
+
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(MessageHandler(filters.Document.PDF, handle_pdf))
+    app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
