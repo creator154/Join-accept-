@@ -1,0 +1,11 @@
+{
+  "name": "natural-english-hindi-pdf-bot",
+  "description": "Telegram bot that creates natural English-Hindi side-by-side PDFs",
+  "buildpacks": [{"url": "heroku/python"}],
+  "formation": {"worker": {"quantity": 1, "size": "basic"}},
+  "env": {
+    "BOT_TOKEN": {"description": "Telegram bot token"},
+    "OPENAI_API_KEY": {"description": "OpenAI API key"},
+    "TRANSLATION_MODEL": {"value": "gpt-4o-mini"}
+  }
+}
