@@ -5,10 +5,10 @@ import signal
 import asyncio
 from pathlib import Path
 
-from deep_translator import GoogleTranslator
 from dotenv import load_dotenv
 import pymupdf as fitz
 from PIL import Image
+import requests
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums import TA_LEFT
@@ -50,6 +50,9 @@ if HINDI_FONT is None:
 
 
 def clean_pdf_text(raw_text: str) -> str:
+    """
+    PDF ki bikhri hui lines ko jodta hai taki translation ekdam natural aur real paper jaisa ho.
+    """
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     cleaned_lines = []
 
@@ -72,15 +75,40 @@ def clean_pdf_text(raw_text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
+def curl_google_translate(text: str) -> str:
+    """
+    Direct curl-style GET request to https://googleapis.com (No API key needed).
+    """
+    url = "https://googleapis.com"
+    params = {
+        "client": "gtx",
+        "sl": "en",
+        "tl": "hi",
+        "dt": "t",
+        "q": text,
+    }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    }
+    response = requests.get(url, params=params, headers=headers, timeout=25)
+    response.raise_for_status()
+    data = response.json()
+
+    # Google GTX JSON response se saare translated sentences jodna
+    translated_parts = [item[0] for item in data[0] if item and item[0]]
+    return "".join(translated_parts)
+
+
 async def translate_text(text: str) -> str:
     cleaned = clean_pdf_text(text)
     if not cleaned:
-        return ""
+        return "(इस पेज पर केवल चित्र/डायग्राम है)"
 
+    # Ek baar me 3500 characters tak bhej sakte hain
     chunks = []
     current = ""
     for line in cleaned.splitlines():
-        if len(current) + len(line) > 3800:
+        if len(current) + len(line) > 3500:
             if current.strip():
                 chunks.append(current.strip())
             current = line
@@ -89,18 +117,16 @@ async def translate_text(text: str) -> str:
     if current.strip():
         chunks.append(current.strip())
 
-    translator = GoogleTranslator(source="en", target="hi")
-
     async def translate_chunk(chunk: str) -> str:
         async with TRANSLATION_SEMAPHORE:
             for attempt in range(3):
                 try:
-                    translated = await asyncio.to_thread(translator.translate, chunk)
-                    await asyncio.sleep(0.5)
+                    translated = await asyncio.to_thread(curl_google_translate, chunk)
+                    await asyncio.sleep(0.4)
                     if translated:
                         return translated
                 except Exception as error:
-                    print(f"Retry {attempt + 1}: {error!r}")
+                    print(f"Curl Translate Retry {attempt + 1}: {error!r}")
                     await asyncio.sleep(2.0 * (attempt + 1))
             return chunk
 
@@ -240,14 +266,9 @@ async def handle_pdf(update: Update, context: ContextTypes.DEFAULT_TYPE):
         total_pages = len(source)
         page_texts = [page.get_text("text").strip() for page in source]
 
-        await status.edit_text(f"🔄 {total_pages} पेज का Bilingual पेपर तैयार हो रहा है...")
+        await status.edit_text(f"🔄 {total_pages} पेज का Bilingual पेपर बन रहा है...")
 
-        async def process_page(text: str) -> str:
-            if text:
-                return await translate_text(text)
-            return "(इस पेज पर केवल चित्र/डायग्राम है)"
-
-        hindi_pages = await asyncio.gather(*(process_page(t) for t in page_texts))
+        hindi_pages = await asyncio.gather(*(translate_text(t) for t in page_texts))
 
         await status.edit_text("📑 फाइनल Bilingual PDF जनरेट की जा रही है...")
         result_pdf = make_bilingual_pdf(original_pdf, hindi_pages)
@@ -280,3 +301,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
