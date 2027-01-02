@@ -2,5 +2,5 @@ python-telegram-bot==21.6
 pymupdf
 Pillow
 reportlab
-deep-translator
+google-genai
 python-dotenv
